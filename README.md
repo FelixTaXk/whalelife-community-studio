@@ -151,6 +151,8 @@ node tools/build-studio-packages.mjs
 
 出图/出视频成功后，返回值里的 `galleryId` 是图库 ID，按 `sendHint` 发出去。只把本地路径报给用户，聊天里是看不到图的。发出去时不必逐项描述画面内容。
 
+装了图库（0.1.2 及以上）时，出图、压字、后台跑完再查（`draw_task`）都会自动入库：内部先试 `offerMedia` 换临时引用，再调用图库的 `gallery_collect` 收进库，所以返回 `galleryId` 就能直接发。万一没入成，返回值里会带 `mediaRef` 和 `galleryNote`，按 `sendHint` 自己调一次 `gallery_collect` 即可（临时引用 24 小时内有效）。
+
 ## 常见问题
 
 **ComfyUI 连不上**：确认地址和端口（默认 `http://127.0.0.1:8188`），以及 ComfyUI 是否带 `--enable-cors-header` 或同源访问。设置页的「测试」会给出版本和设备。

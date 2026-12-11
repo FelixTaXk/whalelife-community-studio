@@ -122,34 +122,94 @@ export async function apply(ctx: Context) {
     return tasks.get(id) ?? null;
   };
 
-  const ingest = async (file: string, description: string, signal?: AbortSignal): Promise<any> => {
+  /**
+   * 出图交给图库。图库 0.1.4 的公开服务只有 status / search / describe / readMedia / offerMedia，
+   * 没有 ingest；所以优先走 ingest（将来图库补上就用），否则 offerMedia 换临时引用，
+   * 再调用图库自己的 gallery_collect 真正入库。两步都失败就把 mediaRef 交回去让模型收。
+   */
+  const ingest = async (
+    file: string,
+    description: string,
+    signal?: AbortSignal,
+    session?: any,
+  ): Promise<{ id: string | null; mediaRef: string | null; note: string }> => {
+    const gallery = (ctx as any).get?.('gallery', false);
+    if (!gallery) return { id: null, mediaRef: null, note: '图库插件没在跑，成品只在本地' };
+    let bytes: Buffer;
     try {
-      const gallery = (ctx as any).get?.('gallery', false);
-      if (!gallery?.ingest) return null;
-      const bytes = readFileSync(file);
-      const result = await gallery.ingest(
-        {
-          base64: bytes.toString('base64'),
-          name: file.split(/[\\/]/).pop(),
-          description: description.slice(0, 500),
-          tags: ['画室', '生成'],
-          purposes: ['image'],
-          source: 'studio',
-        },
+      bytes = readFileSync(file);
+    } catch (error: any) {
+      return { id: null, mediaRef: null, note: `读不到成品文件：${String(error?.message ?? error).slice(0, 200)}` };
+    }
+    const description500 = description.slice(0, 500);
+    if (typeof gallery.ingest === 'function') {
+      try {
+        const result = await gallery.ingest(
+          {
+            base64: bytes.toString('base64'),
+            name: file.split(/[\\/]/).pop(),
+            description: description500,
+            tags: ['画室', '生成'],
+            purposes: ['image'],
+            source: 'studio',
+          },
+          { signal },
+        );
+        const id = String(result?.id ?? result?.asset?.id ?? '').trim() || null;
+        if (id) return { id, mediaRef: null, note: '' };
+      } catch (error: any) {
+        ctx.logger.warn(`[画画] 图库 ingest 失败，改用 gallery_collect：${String(error?.message ?? error).slice(0, 200)}`);
+      }
+    }
+    if (typeof gallery.offerMedia !== 'function') {
+      return { id: null, mediaRef: null, note: '图库版本不支持临时引用（需要 0.1.2 及以上），成品只在本地' };
+    }
+    const sessionId = String(session?.id ?? '').trim();
+    if (!sessionId) return { id: null, mediaRef: null, note: '这次没有会话上下文，图库收不了；成品只在本地' };
+    let mediaRef = '';
+    try {
+      const offered = await gallery.offerMedia(
+        { sessionId, base64: bytes.toString('base64'), source: 'studio' },
         { signal },
       );
-      return result?.id ?? null;
-    } catch {
-      return null;
+      mediaRef = String(offered?.mediaRef ?? '').trim();
+    } catch (error: any) {
+      return { id: null, mediaRef: null, note: `图库拒收这张成品：${String(error?.message ?? error).slice(0, 200)}` };
+    }
+    if (!mediaRef) return { id: null, mediaRef: null, note: '图库没有返回临时引用，成品只在本地' };
+    try {
+      const call: any = await (ctx as any).tools?.call?.(
+        'gallery_collect',
+        { mediaRef, description: description500, tags: ['画室', '生成'], purposes: ['image'] },
+        session,
+      );
+      const result = call?.result ?? call;
+      const id = String(result?.asset?.id ?? result?.id ?? '').trim() || null;
+      if (result?.ok !== false && id) return { id, mediaRef, note: '' };
+      return {
+        id: null,
+        mediaRef,
+        note: `图库没入库：${String(result?.error ?? '没有返回图片 ID').slice(0, 200)}`,
+      };
+    } catch (error: any) {
+      return { id: null, mediaRef, note: `自动入库没成功：${String(error?.message ?? error).slice(0, 200)}` };
     }
   };
 
-  const finish = async (task: any, extra: Record<string, any> = {}) => {
+  /** 已经交给图库的任务，draw_task 回来查时不用再走一遍。 */
+  const delivered = new Map<string, { id: string | null; mediaRef: string | null; note: string }>();
+
+  const finish = async (task: any, extra: Record<string, any> = {}, session?: any) => {
     if (!task) return { status: 'error', error: '任务不存在或已被清理' };
     if (task.status === 'done') {
       const files = (task.files ?? []).filter((file: any) => file.kind === 'image');
       const first = files[0]?.path;
-      const galleryId = first ? await ingest(first, String(task.prompt ?? '')) : null;
+      let handed = first ? delivered.get(String(task.id)) : null;
+      if (first && !handed) {
+        handed = await ingest(first, String(task.prompt ?? ''), session?.signal, session);
+        delivered.set(String(task.id), handed);
+      }
+      const galleryId = handed?.id ?? null;
       return {
         status: 'ok',
         backend: task.backend,
@@ -158,10 +218,14 @@ export async function apply(ctx: Context) {
         width: task.width,
         height: task.height,
         galleryId,
+        mediaRef: handed?.mediaRef ?? null,
+        galleryNote: handed?.note ? handed.note : undefined,
         imageUrl: galleryId ? `/plugins/gallery/image?id=${galleryId}` : null,
         sendHint: galleryId
           ? `想发出去就用 qq_send_gallery：先 qq_list_recipients 确认收件人，parts 里放 {"type":"image","id":"${galleryId}"}；配字最多一条、一句话，别描述画面里有什么（不报衣服、光、镜头），没话说就不配字；actionId 每次自己起一个稳定的。图库 id 只能用这一次这句，不要改 ID 重发。`
-          : '这张还没进图库（图库插件没在跑？），只能给本地路径，发给别人之前先确认图库是否有这张。',
+          : handed?.mediaRef
+            ? `还没进图库：调用 gallery_collect，mediaRef 传 "${handed.mediaRef}"，description 写画面，tags 传 ["画室","生成"]，purposes 传 ["image"]；拿到图片 id 后再按 qq_send_gallery 发。临时引用 24 小时内有效。`
+            : `这张没进图库（${handed?.note ?? '图库没接通'}），只能给本地路径，发给别人之前先确认图库是否有这张。`,
         notes: task.notes,
         taskId: task.id,
         ...extra,
@@ -235,7 +299,7 @@ export async function apply(ctx: Context) {
     );
     const waited = Number(args?.wait_seconds ?? waitDefault);
     const finished = await waitTask(record.id, Math.min(600, Math.max(0, waited)) * 1000, session?.signal);
-    const out: any = await finish(finished);
+    const out: any = await finish(finished, {}, session);
     if (promptNotes.length) out.notes = [...promptNotes, ...(out.notes ?? [])];
     return out;
   };
@@ -546,7 +610,7 @@ export async function apply(ctx: Context) {
       required: ['image', 'text'],
       additionalProperties: false,
     },
-    async run(args: any) {
+    async run(args: any, session?: any) {
       const paths = await studio().paths();
       if (!paths.python) {
         return { status: 'error', error: '没找到 Python，压字用不了。在画室设置页填 python.exe 路径。' };
@@ -566,7 +630,8 @@ export async function apply(ctx: Context) {
       if (args?.out) cli.push('--out', String(args.out));
       const result = await runImgtool(paths.python, paths.script, cli, 60_000, ctx.signal);
       if (!result.ok) return { status: 'error', error: result.error ?? '压字失败' };
-      const galleryId = await ingest(result.path, String(args?.text ?? ''));
+      const handed = await ingest(result.path, String(args?.text ?? ''), session?.signal ?? ctx.signal, session);
+      const galleryId = handed.id;
       return {
         status: 'ok',
         files: [result.path],
@@ -575,10 +640,14 @@ export async function apply(ctx: Context) {
         font: result.font,
         lines: result.lines,
         galleryId,
+        mediaRef: handed.mediaRef,
+        galleryNote: handed.note ? handed.note : undefined,
         imageUrl: galleryId ? `/plugins/gallery/image?id=${galleryId}` : null,
         sendHint: galleryId
           ? `想发出去就用 qq_send_gallery：先 qq_list_recipients 确认收件人，parts 里放 {"type":"image","id":"${galleryId}"}；配字最多一条、一句话，别把图上的字再抄一遍。`
-          : '这张还没进图库，只能给本地路径。',
+          : handed.mediaRef
+            ? `还没进图库：调用 gallery_collect，mediaRef 传 "${handed.mediaRef}"，tags 传 ["画室","生成"]，purposes 传 ["image"]；拿到图片 id 再发。临时引用 24 小时内有效。`
+            : `这张没进图库（${handed.note || '图库没接通'}），只能给本地路径。`,
       };
     },
   });
@@ -667,7 +736,7 @@ export async function apply(ctx: Context) {
       },
       additionalProperties: false,
     },
-    async run(args: any) {
+    async run(args: any, session?: any) {
       const action = String(args?.action ?? (args?.id ? 'get' : 'list'));
       if (action === 'list') {
         const records = tasks.list(Number(args?.limit ?? 20));
@@ -682,7 +751,25 @@ export async function apply(ctx: Context) {
       }
       const record = tasks.get(id);
       if (!record) return { status: 'error', error: `没有这个任务：${id}` };
-      return { status: 'ok', task: { ...record, summary: describeTask(record) } };
+      // 后台跑完的图（超过等待时间才出结果）在这里补交图库，不用再画一次。
+      let galleryId: string | null = null;
+      let mediaRef: string | null = null;
+      let galleryNote: string | undefined;
+      const first = record.status === 'done' ? (record.files ?? []).find((file: any) => file.kind === 'image')?.path : null;
+      if (first) {
+        let handed = delivered.get(id);
+        if (!handed) {
+          handed = await ingest(first, String(record.prompt ?? ''), session?.signal ?? ctx.signal, session);
+          delivered.set(id, handed);
+        }
+        galleryId = handed.id;
+        mediaRef = handed.mediaRef;
+        galleryNote = handed.note ? handed.note : undefined;
+      }
+      return {
+        status: 'ok',
+        task: { ...record, summary: describeTask(record), galleryId, mediaRef, galleryNote },
+      };
     },
   });
 
