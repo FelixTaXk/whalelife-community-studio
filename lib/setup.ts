@@ -8,7 +8,7 @@
  * 不自动下载大模型权重：只给下载地址和放置目录，避免替用户吃带宽和版权。
  * SPDX-License-Identifier: AGPL-3.0-only
  */
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, openSync, readFileSync, statfsSync, writeFileSync } from 'node:fs';
 import { join, isAbsolute } from 'node:path';
@@ -283,12 +283,12 @@ async function waitOnline(baseUrl: string, timeoutMs = 180_000) {
 }
 
 /** 起 ComfyUI（已在跑就直接返回）。日志写到 data/logs/comfyui.log。 */
-export async function startComfy(root: string, dataDir: string, baseUrl = 'http://127.0.0.1:8188'): Promise<DeployState> {
+export async function startComfy(root: string, dataDir: string, baseUrl = 'http://127.0.0.1:8188', idleTimeoutMs = 600_000): Promise<DeployState> {
   const health = await comfyHealth(baseUrl);
   if (health.online) {
     return writeDeployState(dataDir, { state: 'running', step: '已有实例', message: 'ComfyUI 已经在跑', root, url: baseUrl });
   }
-  const python = [join(root, 'venv', 'Scripts', 'python.exe'), join(root, 'venv', 'bin', 'python'), join(root, 'python_embeded', 'python.exe')].find((item) => existsSync(item));
+  const python = [join(root, 'venv', 'Scripts', 'python.exe'), join(root, '.venv', 'Scripts', 'python.exe'), join(root, 'venv', 'bin', 'python'), join(root, 'python_embeded', 'python.exe')].find((item) => existsSync(item));
   if (!existsSync(join(root, 'main.py')) || !python) throw Error('这个目录不是装好的 ComfyUI（缺 main.py 或 venv）');
 
   mkdirSync(join(dataDir, 'logs'), { recursive: true });
@@ -304,6 +304,7 @@ export async function startComfy(root: string, dataDir: string, baseUrl = 'http:
   child.unref();
   const waited = await waitOnline(baseUrl);
   if (waited.online) {
+    scheduleComfyIdleStop(baseUrl, child.pid, idleTimeoutMs);
     return writeDeployState(dataDir, {
       state: 'running',
       step: '已启动',
@@ -323,6 +324,53 @@ export async function startComfy(root: string, dataDir: string, baseUrl = 'http:
     pid: child.pid,
     log,
   });
+}
+
+
+let comfyIdleTimer: ReturnType<typeof setInterval> | null = null;
+
+/** 终止 ComfyUI 进程；Windows 上 ComfyUI 0.50 会自我重启出父子两个进程，按端口兜底清理。 */
+export function stopComfyTree(pid?: number, port = 8188): void {
+  const targets = new Set<number>();
+  if (pid && pid > 0) targets.add(pid);
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8' });
+      for (const line of out.split(/\r?\n/)) {
+        const m = line.match(/^\s*TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/);
+        if (m && Number(m[1]) === port) targets.add(Number(m[2]));
+      }
+    } catch { /* ignore */ }
+  }
+  for (const p of targets) {
+    try {
+      if (process.platform === 'win32') execFileSync('taskkill', ['/F', '/T', '/PID', String(p)], { stdio: 'ignore' });
+      else process.kill(p, 'SIGTERM');
+    } catch { /* already gone */ }
+  }
+}
+
+/** 闲置看门狗：连续 idleTimeoutMs 秒无排队/运行任务即自动关闭 ComfyUI，释放显存。 */
+function scheduleComfyIdleStop(baseUrl: string, pid: number | undefined, idleTimeoutMs = 600_000): void {
+  if (comfyIdleTimer) clearInterval(comfyIdleTimer);
+  const base = String(baseUrl || '').replace(/\/+$/, '');
+  const port = Number(new URL(base).port) || 8188;
+  let lastBusy = Date.now();
+  comfyIdleTimer = setInterval(async () => {
+    try {
+      const res = await fetch(`${base}/queue`, { signal: AbortSignal.timeout(3000) });
+      const q = await res.json();
+      if ((q.queue_running || []).length || (q.queue_pending || []).length) {
+        lastBusy = Date.now();
+        return;
+      }
+      if (Date.now() - lastBusy >= idleTimeoutMs) {
+        if (comfyIdleTimer) { clearInterval(comfyIdleTimer); comfyIdleTimer = null; }
+        stopComfyTree(pid, port);
+      }
+    } catch { /* ComfyUI offline */ }
+  }, 15_000);
+  comfyIdleTimer.unref?.();
 }
 
 async function sdHealth(baseUrl: string, timeoutMs = 4_000) {
